@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from pydantic_extra_types.pendulum_dt import Duration
 import requests
 import threading
+from datetime import datetime
 from typing import Dict, List
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -42,12 +43,22 @@ def _program_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _setup_file_logging() -> None:
-    """把运行日志写到程序目录下的 JavSP.log 和 FileMove.log。"""
+def _setup_file_logging() -> str:
+    """把每次运行的日志写到程序目录下 LOG/JavSP_YYMMDD_hhmmss.log，移动记录写到 FileMove.log。"""
     program_dir = _program_dir()
+    log_dir = os.path.join(program_dir, 'LOG')
+    os.makedirs(log_dir, exist_ok=True)
+    stamp = datetime.now().strftime('%y%m%d_%H%M%S')
+    log_name = f'JavSP_{stamp}.log'
+    suffix = 1
+    while os.path.exists(os.path.join(log_dir, log_name)):
+        log_name = f'JavSP_{stamp}_{suffix}.log'
+        suffix += 1
+    app_log_rel = os.path.join('LOG', log_name)
+
     detail = logging.Formatter('%(asctime)s %(name)s:%(lineno)d %(levelname)s: %(message)s')
     root_logger.setLevel(logging.DEBUG)
-    app_log = logging.FileHandler(os.path.join(program_dir, 'JavSP.log'), encoding='utf-8')
+    app_log = logging.FileHandler(os.path.join(program_dir, app_log_rel), encoding='utf-8')
     app_log.setLevel(logging.DEBUG)
     app_log.setFormatter(detail)
     root_logger.addHandler(app_log)
@@ -59,9 +70,10 @@ def _setup_file_logging() -> None:
     move_log.setLevel(logging.DEBUG)
     move_log.setFormatter(detail)
     move_logger.addHandler(move_log)
+    return app_log_rel
 
 
-_setup_file_logging()
+app_log_path = _setup_file_logging()
 
 
 from javsp.lib import resource_path
@@ -680,7 +692,7 @@ if __name__ == "__main__":
         raise
     except Exception:
         logger.exception('程序异常退出')
-        print(f'{Fore.RED}程序异常退出，详情已写入 JavSP.log{Style.RESET_ALL}')
+        print(f'{Fore.RED}程序异常退出，详情已写入 {app_log_path}{Style.RESET_ALL}')
         try:
             input('按回车键关闭窗口...')
         except EOFError:
