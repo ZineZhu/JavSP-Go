@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased from fork after JavSP-Go
+
+### Added
+- MissAV crawler: requires playwright + greenlet + pyee for Cloudflare firewall, it is also preferred to install Chromium as tested
+### Changed
+- av-wiki.net crawsler: now working for better extraction of actress names
+- fanza crawler: for better plot extraction 
+
 ## [Unreleased](https://github.com/Yuukiy/Javsp/compare/v1.8...HEAD)
 
 ### Added
