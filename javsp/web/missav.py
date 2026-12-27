@@ -163,8 +163,9 @@ def _ensure_playwright_page():
     global _PLAYWRIGHT, _PW_CONTEXT, _PW_PAGE, _PW_CDP, _PW_WINDOW_ID, _PW_NETWORK_BLOCKED
     if _PW_PAGE is not None and not _PW_PAGE.is_closed():
         return _PW_PAGE
-    _close_playwright()
-    _PLAYWRIGHT = sync_playwright().start()
+    # 复用worker线程已启动的Playwright连接，仅在异常重建后为空时才重新启动
+    if _PLAYWRIGHT is None:
+        _PLAYWRIGHT = sync_playwright().start()
     launch_kwargs = {
         'headless': False,
         'locale': 'ja-JP',
@@ -334,12 +335,35 @@ def _playwright_credentials():
     return result, ua
 
 
+def _terminate_playwright_driver():
+    """关闭管道前终止Node驱动进程，避免其残留事件写入已关闭管道触发EPIPE。
+    Playwright的PipeTransport.request_stop直接关闭stdin，若CDP/Frame事件尚未发完，
+    Node驱动会向已关闭的stdout写入而报EPIPE。
+    """
+    try:
+        impl = getattr(_PLAYWRIGHT, '_impl_obj', None)
+        conn = getattr(impl, '_connection', None)
+        proc = getattr(getattr(conn, '_transport', None), '_proc', None)
+        if proc is not None and getattr(proc, 'returncode', 0) is None:
+            proc.terminate()
+            time.sleep(0.5)
+    except Exception as e:
+        logger.debug(f'MissAV: 终止Playwright驱动进程失败: {e}')
+
+
 def _close_playwright():
     """关闭Playwright浏览器与驱动进程（仅在worker线程中调用）
-    先停掉页面后台请求并关闭上下文，留出事件排空时间后再停驱动，
-    避免Node驱动在管道关闭瞬间写入网络响应事件触发EPIPE。
+    先停用CDP事件源、停止页面后台请求并关闭上下文，排空事件后再终止驱动并停连接，
+    避免Node驱动在管道关闭瞬间写入CDP/Frame事件触发EPIPE。
     """
     global _PLAYWRIGHT, _PW_CONTEXT, _PW_PAGE, _PW_CDP, _PW_WINDOW_ID, _PW_NETWORK_BLOCKED
+    if _PW_CDP is not None:
+        try:
+            _set_media_blocking(False)
+            _PW_CDP.detach()
+        except Exception:
+            pass
+        time.sleep(0.4)
     if _PW_PAGE is not None:
         try:
             _PW_PAGE.evaluate('window.stop()')
@@ -350,8 +374,9 @@ def _close_playwright():
             _PW_CONTEXT.close()
         except Exception:
             pass
-        time.sleep(0.8)
+        time.sleep(1.5)
     if _PLAYWRIGHT is not None:
+        _terminate_playwright_driver()
         try:
             _PLAYWRIGHT.stop()
         except Exception:
@@ -426,8 +451,8 @@ def _pw_shutdown():
     with _PW_LOCK:
         if _PW_THREAD is not None and _PW_THREAD.is_alive() and _PW_CMD_Q is not None:
             try:
-                _PW_CMD_Q.put((None, None), timeout=1)
-                _PW_THREAD.join(timeout=10)
+                _PW_CMD_Q.put(None, timeout=1)
+                _PW_THREAD.join(timeout=15)
             except Exception:
                 pass
 
