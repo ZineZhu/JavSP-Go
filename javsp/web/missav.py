@@ -65,11 +65,15 @@ def _is_cloudflare_block(resp, text: str) -> bool:
 def _looks_like_cf_challenge(text: str, title: str = '') -> bool:
     """判断浏览器页面是否仍停留在Cloudflare质询页"""
     lower = (text or '').lower()
+    title_lower = (title or '').lower()
+    cf_title_words = ('just a moment', 'attention required', 'checking your browser', 'しばらくお待ち')
+    # 正常详情页会内嵌Turnstile脚本/标记，标题是影片名时不能被HTML标记误判为质询
+    if title_lower and not any(k in title_lower for k in cf_title_words):
+        return False
+    if any(k in title_lower for k in cf_title_words):
+        return True
     if any(k in lower for k in ('cf-challenge-running', 'challenge-platform',
                                 'turnstile-wrapper', 'cf-browser-verification')):
-        return True
-    title_lower = (title or '').lower()
-    if any(k in title_lower for k in ('just a moment', 'attention required', 'checking your browser')):
         return True
     return 'cloudflare' in lower and any(marker in lower for marker in CF_MARKERS)
 
@@ -158,6 +162,16 @@ def _set_window_minimized(minimized: bool) -> bool:
         return False
 
 
+def _backup_broken_profile(profile_dir: str) -> None:
+    """持久化profile损坏时仅改名备份（不删除），让Chromium用干净目录启动"""
+    if not os.path.isdir(profile_dir):
+        return
+    backup = f'{profile_dir}.broken-{time.strftime("%Y%m%d_%H%M%S")}'
+    os.rename(profile_dir, backup)
+    os.makedirs(profile_dir, exist_ok=True)
+    logger.warning(f'MissAV: 浏览器配置目录异常，已备份至 {backup} 并重建')
+
+
 def _ensure_playwright_page():
     """在常驻worker线程内启动默认最小化的Chromium窗口（使用 config.yml 的代理）"""
     global _PLAYWRIGHT, _PW_CONTEXT, _PW_PAGE, _PW_CDP, _PW_WINDOW_ID, _PW_NETWORK_BLOCKED
@@ -182,7 +196,14 @@ def _ensure_playwright_page():
     profile_dir = os.environ.get('JAVSP_MISSAV_BROWSER_PROFILE') or os.path.join(
         os.getenv('LOCALAPPDATA') or os.environ.get('TEMP') or '.', 'JavSP', 'missav-playwright-profile')
     os.makedirs(profile_dir, exist_ok=True)
-    _PW_CONTEXT = _PLAYWRIGHT.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
+    try:
+        _PW_CONTEXT = _PLAYWRIGHT.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
+    except Exception as e:
+        if not any(k in str(e).lower() for k in FATAL_BROWSER_ERRORS):
+            raise
+        logger.warning(f'MissAV: 浏览器启动即关闭，判定为配置目录损坏，重建后重试: {str(e).splitlines()[0]}')
+        _backup_broken_profile(profile_dir)
+        _PW_CONTEXT = _PLAYWRIGHT.chromium.launch_persistent_context(profile_dir, **launch_kwargs)
     _PW_PAGE = _PW_CONTEXT.pages[0] if _PW_CONTEXT.pages else _PW_CONTEXT.new_page()
     _PW_CDP = _PW_CONTEXT.new_cdp_session(_PW_PAGE)
     _PW_WINDOW_ID = None
@@ -225,9 +246,22 @@ def _playwright_fetch(url: str, _retry: bool = True):
                 logger.warning(f'MissAV: 浏览器窗口异常关闭，重启后重试一次: {e}')
                 _close_playwright()
                 return _playwright_fetch(url, _retry=False)
+            if any(k in str(e).lower() for k in ('err_', 'net::', 'proxy', 'timed out', 'timeout')):
+                net_warned = True
+                msg = (f'MissAV: 浏览器打开页面失败（网络或代理不可达），已弹出窗口以便查看错误；'
+                       f'请检查 config.yml 的 network.proxy_server: {str(e).splitlines()[0]}')
+                logger.warning(msg)
+                print(msg, flush=True)
+                _set_window_minimized(False)
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
             raise
         deadline = time.time() + timeout
         warned = False
+        net_warned = False
+        blank_since = None
         no_content_since = None
         wrong_path_since = None
         detail_wait_since = None
@@ -255,9 +289,53 @@ def _playwright_fetch(url: str, _retry: bool = True):
                 time.sleep(1)
                 continue
             text = info.get('html') or ''
-            current_path = urlparse(info.get('url') or '').path.rstrip('/').lower()
+            current_url = info.get('url') or ''
+            current_path = urlparse(current_url).path.rstrip('/').lower()
             # 站点可能给详情页加路径前缀（如 /dm41/ja/HUNTC-100），以目标路径结尾即视为命中
             is_target_path = bool(suffix) and (current_path == expected_path or current_path.endswith(suffix))
+            title = ''
+            try:
+                title = page.title()
+            except Exception:
+                pass
+            # 先识别CF质询与浏览器错误页，避免interactive状态的挑战页被误判为详情页渲染中
+            if _looks_like_cf_challenge(text, title):
+                no_content_since = None
+                wrong_path_since = None
+                detail_wait_since = None
+                if not warned:
+                    warned = True
+                    msg = (f'MissAV: 检测到 Cloudflare Turnstile 验证，已弹出浏览器窗口，'
+                           f'请在窗口中完成验证（完成后脚本自动继续，最长等待 {timeout} 秒）: {url}')
+                    logger.warning(msg)
+                    print(msg, flush=True)
+                    # 质询期放行页面全部资源（含CF挑战所需资源），并在结束后恢复屏蔽
+                    _set_media_blocking(False)
+                    _set_window_minimized(False)
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
+                time.sleep(1.5)
+                continue
+            if not net_warned and (current_url in ('', 'about:blank') or current_url.startswith('chrome-error://')
+                    or any(k in title.upper() for k in ('ERR_PROXY', 'ERR_CONNECTION', 'ERR_NAME_NOT_RESOLVED',
+                                                        'ERR_TUNNEL', 'ERR_TIMED_OUT'))):
+                if blank_since is None:
+                    blank_since = time.time()
+                elif time.time() - blank_since > 8:
+                    net_warned = True
+                    msg = (f'MissAV: 浏览器无法加载目标页面（网络或代理不可达），已弹出窗口以便查看错误；'
+                           f'请检查 config.yml 的 network.proxy_server: {url}')
+                    logger.warning(msg)
+                    print(msg, flush=True)
+                    _set_window_minimized(False)
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
+            else:
+                blank_since = None
             if info.get('ogTitle') and text and is_target_path:
                 if info.get('ready') == 'complete' and '品番' in text:
                     logger.debug('MissAV: 已从浏览器窗口取得完整页面HTML')
@@ -277,28 +355,7 @@ def _playwright_fetch(url: str, _retry: bool = True):
                 wrong_path_since = None
                 time.sleep(1.5)
                 continue
-            title = ''
-            try:
-                title = page.title()
-            except Exception:
-                pass
-            if _looks_like_cf_challenge(text, title):
-                no_content_since = None
-                wrong_path_since = None
-                if not warned:
-                    warned = True
-                    msg = (f'MissAV: 检测到 Cloudflare Turnstile 验证，已弹出浏览器窗口，'
-                           f'请在窗口中完成验证（完成后脚本自动继续，最长等待 {timeout} 秒）: {url}')
-                    logger.warning(msg)
-                    print(msg, flush=True)
-                    # 质询期放行页面全部资源（含CF挑战所需资源），并在结束后恢复屏蔽
-                    _set_media_blocking(False)
-                    _set_window_minimized(False)
-                    try:
-                        page.bring_to_front()
-                    except Exception:
-                        pass
-            elif info.get('ready') == 'complete':
+            if info.get('ready') == 'complete':
                 if not is_target_path:
                     if wrong_path_since is None:
                         wrong_path_since = time.time()
@@ -313,7 +370,8 @@ def _playwright_fetch(url: str, _retry: bool = True):
             time.sleep(1.5)
         raise SiteBlocked(f'MissAV: 等待浏览器人工验证超时（{timeout}秒），请检查代理或网络: {url}')
     finally:
-        _set_window_minimized(True)
+        if not net_warned:
+            _set_window_minimized(True)
 
 
 def _playwright_credentials():
